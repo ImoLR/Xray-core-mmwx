@@ -921,7 +921,15 @@ func prune(values []time.Time, cutoff time.Time) []time.Time {
 }
 
 func identityFromContext(ctx context.Context) Snapshot {
+	snapshot, _ := dialIdentityFromContext(ctx)
+	return snapshot
+}
+
+// dialIdentityFromContext also returns the protocol name of the outbound that
+// makes the dial ("freedom" for a direct one).
+func dialIdentityFromContext(ctx context.Context) (Snapshot, string) {
 	snapshot := Snapshot{}
+	outbound := ""
 	if inbound := session.InboundFromContext(ctx); inbound != nil {
 		snapshot.Identity.InboundTag = inbound.Tag
 		snapshot.InboundName = inbound.Name
@@ -936,9 +944,10 @@ func identityFromContext(ctx context.Context) Snapshot {
 	}
 	if outbounds := session.OutboundsFromContext(ctx); len(outbounds) > 0 {
 		snapshot.OutboundTag = outbounds[len(outbounds)-1].Tag
+		outbound = outbounds[len(outbounds)-1].Name
 	}
 	snapshot.Attributed = snapshot.Identity.InboundTag != "" && snapshot.Identity.User != ""
-	return snapshot
+	return snapshot, outbound
 }
 
 func sourceFromContext(ctx context.Context) string {
@@ -1100,7 +1109,7 @@ func (m *Manager) acquire(ctx context.Context, destination xnet.Destination) (*l
 		return nil, nil
 	}
 	now := m.now()
-	identity := identityFromContext(ctx)
+	identity, outbound := dialIdentityFromContext(ctx)
 	tag := identity.Identity.InboundTag
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -1146,7 +1155,7 @@ func (m *Manager) acquire(ctx context.Context, destination xnet.Destination) (*l
 	}
 	// Only dials that pass every limit reach a destination, so only they count
 	// as scanning; the dial that reaches a threshold is refused with the block.
-	if scan != nil && scan.enabled && m.scanDialLocked(tag, destination, now) {
+	if scan != nil && scan.enabled && m.scanDialLocked(tag, destination, outbound == directOutbound, now) {
 		return nil, m.rejectLocked(item, key, group, BlockedIdentity, 0)
 	}
 	item.attemptTimes = append(item.attemptTimes, now)

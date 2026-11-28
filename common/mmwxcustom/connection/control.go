@@ -37,7 +37,10 @@ type controlSnapshot struct {
 //     tracked, so a guarded connection counts like an unguarded one (guard_hop.go).
 //   - scan_guard.v1: /v1/config accepts scan_guard + scan_unblock and
 //     GET /v1/scan reports hits (scan_guard.go).
-var ControlFeatures = []string{"anytls.downlink_stats", "snell.udp_per_packet_target", GuardHopFeature, ScanGuardFeature}
+//   - scan_guard.flood.v1: scan_guard accepts flood / flood_window_s /
+//     flood_action and GET /v1/scan reports flood hits + flood_peak, with
+//     ?peak=reset (scan_flood.go).
+var ControlFeatures = []string{"anytls.downlink_stats", "snell.udp_per_packet_target", GuardHopFeature, ScanGuardFeature, ScanFloodFeature}
 
 var controlRuntime struct {
 	sync.Mutex
@@ -141,7 +144,15 @@ func newControlServer(manager *Manager) *http.Server {
 			}
 			after = parsed
 		}
-		writeControlJSON(w, http.StatusOK, manager.ScanReport(after))
+		resetPeak := false
+		if value := r.URL.Query().Get("peak"); value != "" {
+			if value != "reset" {
+				writeControlJSON(w, http.StatusBadRequest, map[string]any{"error": "peak must be reset"})
+				return
+			}
+			resetPeak = true
+		}
+		writeControlJSON(w, http.StatusOK, manager.ScanReportPeak(after, resetPeak))
 	})
 	mux.HandleFunc("/v1/config", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPut {

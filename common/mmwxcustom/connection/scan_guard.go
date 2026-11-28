@@ -31,6 +31,8 @@ import (
 // per dial. On, each dial costs a few map operations: expiry walks a time-
 // ordered queue, so there is no sweep, no goroutine and no per-connection log
 // line, and memory per identity is bounded by the queue caps below.
+//
+// flood > 0 adds single-target flood counting (scan_flood.go).
 
 const (
 	ScanGuardFeature = "scan_guard.v1"
@@ -47,10 +49,12 @@ const (
 
 	// A repeated key is re-queued after 1/scanRequeue of its window.
 	scanRequeue = 8
-	// Queue caps per identity. The pair cap is above the most pairs a pattern
-	// can keep live without a hit under the default thresholds ((1000-1) hosts
-	// x (30-1) ports); the host cap is above the highest total threshold. A
-	// full queue records no new key until old ones expire (fail open).
+	// Queue caps per identity, in queue entries (a live key holds at most
+	// scanRequeue+1). The pair queue cap is above the most distinct pairs a
+	// pattern can keep live without a hit under the default thresholds
+	// ((1000-1) hosts x (30-1) ports); the host queue cap is above the highest
+	// total threshold. A full queue records no new key until old ones expire
+	// (fail open).
 	scanMaxPairQueue = 32768
 	scanMaxHostQueue = 2 * scanMaxThreshold
 	// Hits kept for GET /v1/scan.
@@ -69,6 +73,10 @@ type ScanGuardConfig struct {
 	Vertical      *int     `json:"vertical"`
 	Total         *int     `json:"total"`
 	TotalWindowS  *int     `json:"total_window_s"`
+	// Single-target flood (scan_flood.go); flood 0 or omitted = off.
+	Flood        *int    `json:"flood"`
+	FloodWindowS *int    `json:"flood_window_s"`
+	FloodAction  *string `json:"flood_action"`
 }
 
 // ScanUnblock lifts the scan block of Identity when Seq is the seq of the hit
@@ -88,6 +96,8 @@ type ScanHit struct {
 	WindowS  int       `json:"window_s"`
 	At       time.Time `json:"at"`
 	Seq      uint64    `json:"seq"`
+	// Observe marks a flood hit recorded without blocking.
+	Observe bool `json:"observe,omitempty"`
 }
 
 type ScanReport struct {
@@ -96,6 +106,9 @@ type ScanReport struct {
 	// Blocked lists the identities the guard blocks right now with the hit
 	// that blocked them.
 	Blocked []ScanHit `json:"blocked"`
+	// FloodPeak lists, while flood counting is on, every identity with a
+	// counted direct dial since the last peak reset; omitted when empty.
+	FloodPeak []FloodPeak `json:"flood_peak,omitempty"`
 }
 
 type scanSettings struct {
@@ -262,6 +275,13 @@ type scanGuard struct {
 	next    int
 	seq     uint64
 	base    time.Time
+	// Flood counting (scan_flood.go): floods maps each listed tag to its
+	// state (nil until its first counted dial) while flood is on.
+	flood       floodSettings
+	floods      map[string]*floodState
+	observed    scanWindow[floodObserveKey]
+	observeHits []ScanHit
+	observeNext int
 }
 
 // newScanGuard starts seq at the start time in microseconds, so seqs keep
@@ -286,6 +306,7 @@ func (g *scanGuard) record(hit ScanHit) {
 
 type resolvedScanGuard struct {
 	settings   scanSettings
+	flood      floodSettings
 	identities map[string]struct{}
 }
 
@@ -354,7 +375,11 @@ func resolveScanGuard(config *ScanGuardConfig) (*resolvedScanGuard, error) {
 		}
 		identities[identity] = struct{}{}
 	}
-	return &resolvedScanGuard{settings: settings, identities: identities}, nil
+	flood, err := resolveFlood(config)
+	if err != nil {
+		return nil, err
+	}
+	return &resolvedScanGuard{settings: settings, flood: flood, identities: identities}, nil
 }
 
 func validateScanUnblock(entries []ScanUnblock) error {
@@ -385,6 +410,8 @@ func (m *Manager) applyScanConfigLocked(resolved *resolvedScanGuard, unblock []S
 	if resolved == nil {
 		g.enabled = false
 		g.guarded = make(map[string]*scanCounter)
+		g.flood = floodSettings{}
+		g.floods = nil
 		return
 	}
 	keep := g.enabled && g.settings == resolved.settings
@@ -396,9 +423,27 @@ func (m *Manager) applyScanConfigLocked(resolved *resolvedScanGuard, unblock []S
 			guarded[identity] = nil
 		}
 	}
+	// Flood counters (and peaks) reset only when the flood settings change.
+	keepFlood := g.enabled && g.flood == resolved.flood
+	var floods map[string]*floodState
+	if resolved.flood.threshold > 0 {
+		floods = make(map[string]*floodState, len(resolved.identities))
+		for identity := range resolved.identities {
+			if keepFlood {
+				floods[identity] = g.floods[identity]
+			} else {
+				floods[identity] = nil
+			}
+		}
+	}
+	if !keepFlood {
+		g.observed = scanWindow[floodObserveKey]{}
+	}
 	g.enabled = true
 	g.settings = resolved.settings
 	g.guarded = guarded
+	g.flood = resolved.flood
+	g.floods = floods
 }
 
 func (m *Manager) scanBlockedLocked(tag string) bool {
@@ -424,10 +469,11 @@ func scanHostOf(address xnet.Address) (scanHost, bool) {
 	return scanHost{ip: ip.Unmap()}, true
 }
 
-// scanDialLocked counts one admitted TCP dial of inbound tag. On a hit it
-// blocks the tag, closes its tracked inbound sockets and returns true; the
+// scanDialLocked counts one admitted TCP dial of inbound tag; direct means
+// it leaves through a freedom outbound (only those count as flood). On a hit
+// it blocks the tag, closes its tracked inbound sockets and returns true; the
 // caller refuses the dial.
-func (m *Manager) scanDialLocked(tag string, destination xnet.Destination, now time.Time) bool {
+func (m *Manager) scanDialLocked(tag string, destination xnet.Destination, direct bool, now time.Time) bool {
 	g := m.scan
 	counter, guarded := g.guarded[tag]
 	if !guarded {
@@ -441,7 +487,11 @@ func (m *Manager) scanDialLocked(tag string, destination xnet.Destination, now t
 		counter = newScanCounter()
 		g.guarded[tag] = counter
 	}
-	hit, reached := counter.add(&g.settings, host, uint16(destination.Port), int64(now.Sub(g.base)))
+	at := int64(now.Sub(g.base))
+	hit, reached := counter.add(&g.settings, host, uint16(destination.Port), at)
+	if !reached && direct && g.flood.threshold > 0 {
+		hit, reached = g.floodDialLocked(tag, scanPair{host: host, port: uint16(destination.Port)}, at, now)
+	}
 	if !reached {
 		return false
 	}
@@ -454,6 +504,9 @@ func (m *Manager) scanDialLocked(tag string, destination xnet.Destination, now t
 	// Stop counting: a blocked identity dials nothing until it is unblocked,
 	// and then it starts from empty windows.
 	g.guarded[tag] = nil
+	if state := g.floods[tag]; state != nil {
+		state.restart(at)
+	}
 	for identity, item := range m.states {
 		if identity.InboundTag == tag {
 			item.snapshot.Blocked = true
@@ -477,9 +530,14 @@ func (m *Manager) scanDialLocked(tag string, destination xnet.Destination, now t
 	return true
 }
 
-// ScanReport returns the hits with seq > after (oldest first) and the current
-// scan blocks.
+// ScanReport returns the hits with seq > after (oldest first), the current
+// scan blocks and the flood peaks.
 func (m *Manager) ScanReport(after uint64) ScanReport {
+	return m.ScanReportPeak(after, false)
+}
+
+// ScanReportPeak is ScanReport; resetPeak starts new flood peaks once read.
+func (m *Manager) ScanReportPeak(after uint64, resetPeak bool) ScanReport {
 	report := ScanReport{Version: 1, Hits: []ScanHit{}, Blocked: []ScanHit{}}
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -493,9 +551,29 @@ func (m *Manager) ScanReport(after uint64) ScanReport {
 			report.Hits = append(report.Hits, hit)
 		}
 	}
+	if len(g.observeHits) > 0 {
+		for index := range g.observeHits {
+			hit := g.observeHits[(g.observeNext+index)%len(g.observeHits)]
+			if hit.Seq > after {
+				report.Hits = append(report.Hits, hit)
+			}
+		}
+		sort.Slice(report.Hits, func(i, j int) bool { return report.Hits[i].Seq < report.Hits[j].Seq })
+	}
 	for _, hit := range g.blocked {
 		report.Blocked = append(report.Blocked, hit)
 	}
 	sort.Slice(report.Blocked, func(i, j int) bool { return report.Blocked[i].Identity < report.Blocked[j].Identity })
+	for identity, state := range g.floods {
+		if state == nil || state.peak.count == 0 {
+			continue
+		}
+		peak := state.peak
+		report.FloodPeak = append(report.FloodPeak, FloodPeak{Identity: identity, Count: peak.count, Host: peak.pair.host.String(), Port: peak.pair.port, WindowS: g.flood.windowS, At: g.base.Add(time.Duration(peak.at)).UTC()})
+		if resetPeak {
+			state.peak = floodPeak{}
+		}
+	}
+	sort.Slice(report.FloodPeak, func(i, j int) bool { return report.FloodPeak[i].Identity < report.FloodPeak[j].Identity })
 	return report
 }
